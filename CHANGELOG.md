@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.1.0 — 2026-12-03
+
+- fix: layer export gives each layer the programme's frame count and asks for its rate as a rational (#63) (#64) (3c23947)
+- ci: a contract:breaking pull request on 1.x needs the major label (Velisa ADR-031 section 5) (#62) (d181c06)
+- ci: release gate leaves contract:* labels out of the count (#61) (36c3ecc)
+
 ## v1.0.0 — 2026-11-20
 
 - feat!: 1.0.0 — the four element types with OS capability ids are STABLE; breaking changes to them only in a major release (ADR-35) (#60) (9ed3dcf)
