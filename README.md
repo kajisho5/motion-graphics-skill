@@ -288,6 +288,13 @@ ffmpeg-skill reads each layer's alpha back (its `alpha` verification step), and 
 `ffmpeg_skill_lacks_flag`), and `doctor` reports `ffmpeg-skill-feature:layer_export`. The test composites the layers over the
 clean video with `ffmpeg-skill/overlay` and checks the burned programme comes back at 30 dB PSNR or more. See ADR-30.
 
+Frame rate and frame count (ADR-36): the canvas, and so every layer, has the programme's frame count (its video stream's, even when
+an audio stream makes the file longer) and is asked for its rate as a rational (`r_frame_rate`, e.g. `30000/1001`).
+`response.layer_export` and the manifest give `programme {frames, r_frame_rate, video_duration}`, each layer's `frames` and `r_frame_rate`, and
+`frame_alignment {frames, rate, aligned}`; a layer with another frame count is `VALIDATION_ERROR` (`frame_count_mismatch`).
+ffmpeg-skill's `background --fps` cannot take a rational yet (kajisho5/ffmpeg-skill#840): until it does, a 30000/1001 programme's
+layers have its frames but are written at `2997/100`, `frame_alignment.rate` is `false` and each layer gets a warning.
+
 ## Timeline validation
 
 - `start >= 0`, `end > start`, both **finite** (`NaN`/`Infinity` are rejected as `INVALID_TIME_RANGE`).

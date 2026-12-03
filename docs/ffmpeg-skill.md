@@ -74,7 +74,10 @@ what this skill emits:
   and without `audio_stream`). Detected like the optional flags; a checkout without every one of them (ffmpeg-skill before
   3.2.3) refuses the option before rendering, and doctor reports `ffmpeg-skill-feature:layer_export` with the `--alpha-codec`
   choices it offers. Each layer's `alpha_codec`, `alpha_mode`, `verified` and `alpha` verification step are read off the tool's
-  own result
+  own result. `background --fps` is given the programme's rate as a rational (`30000/1001`) when a dry run of the checkout's
+  `background` with that value succeeds and plans it into its command (`FfmpegSkill.background_takes_rational_fps`, ADR-36), and as
+  a decimal otherwise: ffmpeg-skill 4.39.1 and earlier take a float and write it with `:g` (`29.97`, read by FFmpeg as `2997/100`,
+  kajisho5/ffmpeg-skill#840)
 
 ## `dropped_non_av_streams` (ffmpeg-skill 0.12.1)
 

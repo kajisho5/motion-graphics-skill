@@ -13,7 +13,8 @@ records it with `verified`.
 Pure here: parsing the request option, the file names and the manifest. The calls are made by the executor."""
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Sequence
+from fractions import Fraction
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from . import SKILL_ID
 from .errors import MotionGraphicsError
@@ -36,6 +37,70 @@ LAYER_EXPORT_FLAGS: Dict[str, tuple] = {"background": ("transparent", "fps", "al
 # keep the tags of what they draw on, so every layer says the matrix it was drawn in. Without them a layer reads as "unknown", and a
 # compositor that negotiates colour (FFmpeg 7.1 and later) converts the picture under it from BT.709 to its guess.
 FIELDS = ("directory", "alpha_codec", "alpha_mode")
+
+
+# ffmpeg's own limit on the denominator of a frame rate it parses from a decimal (av_parse_video_rate: 1001000)
+MAX_RATE_DENOMINATOR = 1001000
+
+
+def rate_of(video: Dict[str, Any]) -> Optional[Fraction]:
+    """A probed video stream's frame rate as an exact rational: its `r_frame_rate` ("30000/1001"), or its decimal `fps` when that
+    is all the probe gives. None when neither is a positive rate (ADR-36)."""
+    text = video.get("r_frame_rate")
+    if isinstance(text, str) and "/" in text:
+        num, _, den = text.partition("/")
+        try:
+            rate = Fraction(int(num), int(den))
+            if rate > 0:
+                return rate
+        except (ValueError, ZeroDivisionError):
+            pass
+    fps = video.get("fps")
+    if isinstance(fps, (int, float)) and not isinstance(fps, bool) and fps > 0:
+        return Fraction(str(float(fps))).limit_denominator(MAX_RATE_DENOMINATOR)
+    return None
+
+
+def rate_text(rate: Optional[Fraction]) -> Optional[str]:
+    """A rate as `r_frame_rate` writes it: "30000/1001", "30/1"."""
+    return f"{rate.numerator}/{rate.denominator}" if rate is not None else None
+
+
+def frame_count(video: Dict[str, Any], rate: Optional[Fraction], duration: Optional[float] = None) -> Optional[int]:
+    """How many frames a probed video stream has: the container's count (`nb_frames`), else the stream's length times its rate
+    (the container's length when the stream has none). None when it cannot be told."""
+    n = video.get("nb_frames")
+    if isinstance(n, int) and not isinstance(n, bool) and n > 0:
+        return n
+    if isinstance(n, str) and n.isdigit() and int(n) > 0:
+        return int(n)
+    length = video.get("duration") or duration
+    if rate is not None and isinstance(length, (int, float)) and length > 0:
+        return max(1, round(float(length) * rate))
+    return None
+
+
+def canvas_rate(rate: Fraction, takes_rational: bool) -> Tuple[str, Fraction]:
+    """What ffmpeg-skill/background --fps is given for a canvas at `rate`, and the rate the canvas is then written at.
+
+    A whole rate is given as a whole number. A fractional rate is given as the rational ("30000/1001") when the checkout's --fps
+    takes one (adapter.FfmpegSkill.background_takes_rational_fps); otherwise as the decimal ffmpeg-skill writes it with (`:g`,
+    six significant digits), which FFmpeg reads as an exact decimal ratio: 29.97 -> 2997/100, not 30000/1001 (kajisho5/ffmpeg-skill#840)."""
+    if rate.denominator == 1:
+        return str(rate.numerator), rate
+    if takes_rational:
+        return rate_text(rate) or "", rate
+    text = f"{float(rate):g}"
+    return text, Fraction(text)
+
+
+def canvas_seconds(frames: int, written_rate: Fraction) -> float:
+    """The --duration that makes a canvas of exactly `frames` frames at `written_rate`: a quarter frame short of `frames` frames' length.
+    Measured with ffmpeg-skill 4.39.1 on FFmpeg 6.1.1, the canvas gets round(duration x rate) frames (118.45 frames' length gives 118,
+    118.55 gives 119); a cut that keeps every frame starting before the duration would keep `frames` frames for any time in
+    ((frames - 1) / rate, frames / rate]. A quarter frame short is inside both, and the millisecond the time is written to
+    (ffmpeg-skill's -t) moves it far less than a quarter frame at any rate up to 500 fps."""
+    return float((Fraction(frames) - Fraction(1, 4)) / written_rate)
 
 
 def retag_for(video: Dict[str, Any]) -> Optional[str]:
@@ -93,6 +158,18 @@ def alpha_step(data: Any) -> Optional[Dict[str, Any]]:
     return None
 
 
+def frame_alignment(programme: Dict[str, Any], layers: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Each layer's frame count and rate against the programme's (ADR-36): {frames, rate, aligned}. `frames` / `rate` are true when
+    every layer has the programme's, false when one differs, and None when the programme's could not be read."""
+    def same(key: str) -> Optional[bool]:
+        want = programme.get(key)
+        if want is None:
+            return None
+        return all(layer.get(key) == want for layer in layers)
+    frames, rate = same("frames"), same("r_frame_rate")
+    return {"frames": frames, "rate": rate, "aligned": frames is True and rate is True}
+
+
 def manifest_document(programme: Dict[str, Any], settings: Dict[str, Any], canvas: Dict[str, Any], layers: List[Dict[str, Any]]) -> Dict[str, Any]:
     """The manifest written beside the layers. File names only (no absolute path), so the directory can be moved as a whole."""
     return {"schema": LAYERS_MANIFEST_SCHEMA, "skill": SKILL_ID,
@@ -101,7 +178,9 @@ def manifest_document(programme: Dict[str, Any], settings: Dict[str, Any], canva
             "composite": "each layer is the programme's full length from 0 s, at 0,0, the programme's size; laid over the clean video in this list's "
                          "order (the order the programme was rendered in) it gives the burned programme",
             "layers": [{k: layer[k] for k in ("id", "type", "start", "end", "box", "box_precision", "file", "sha256", "size", "duration",
-                                              "alpha_codec", "alpha_mode", "verified", "alpha") if k in layer} for layer in layers],
+                                              "alpha_codec", "alpha_mode", "verified", "alpha", "frames", "r_frame_rate") if k in layer}
+                       for layer in layers],
+            "frame_alignment": frame_alignment(programme, layers),
             "verified": all(layer.get("verified") is True for layer in layers)}
 
 
@@ -129,6 +208,12 @@ def contract_section() -> Dict[str, Any]:
         "verification": "ffmpeg-skill reads each layer's alpha back (its `alpha` step: an alpha plane is stored, and every frame's alpha is at or above the "
                         "canvas's) and says `verified`; this skill also probes each layer (size, length). A layer that ffmpeg-skill does not report "
                         "verified is a warning, and layer_export.verified is false",
+        "frame_timing": "the canvas has the programme's frame count (its video stream's, not the container's length, which an audio stream can "
+                        "make longer) and its rate as a rational (r_frame_rate, e.g. 30000/1001); a fractional rate is passed to ffmpeg-skill/background "
+                        "--fps as that rational when the checkout takes one, otherwise as the decimal it writes (29.97 -> 2997/100, kajisho5/ffmpeg-skill#840) "
+                        "with the frame count still the programme's. Each layer's frames and r_frame_rate are probed and recorded (response.layer_export "
+                        "layers[].frames / r_frame_rate, programme {frames, r_frame_rate, video_duration}, frame_alignment {frames, rate, aligned}; the same in manifest.json); "
+                        "a layer with another frame count than the programme is VALIDATION_ERROR (details.reason frame_count_mismatch), another rate a warning",
         "box": "the element's box at rest, as reserved_regions computes it: exact for a shape and a sized image / video / layer, estimated for templates "
                "(box_precision says which); null when it could not be measured",
     }
