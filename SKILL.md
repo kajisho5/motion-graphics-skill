@@ -59,6 +59,8 @@ motion-graphics run request.json --json --workspace .                 # 4. rende
    chain (source video, per-element asset/font identities, operation chain, output hash).
    With `options.layer_export` the run also writes each element alone on transparent (`response.layer_export`: one file per
    element and a manifest); check `layer_export.verified` (ffmpeg-skill read every layer's alpha back) before handing them on.
+   Also check `layer_export.frame_alignment.aligned`: every layer has the programme's frame count, but on a fractional rate
+   (30000/1001) the layers are written at 2997/100 until ffmpeg-skill's `background --fps` takes a rational (ADR-36).
 
 Full request/response shapes: `motion-graphics contract --json` (`request.shape`, `response.success.{run,plan,validate}`).
 

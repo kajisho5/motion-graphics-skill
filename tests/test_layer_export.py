@@ -5,6 +5,7 @@ ffmpeg-skill/overlay, which must give the burned programme back within the state
 import json
 import re
 import subprocess
+from fractions import Fraction
 from types import SimpleNamespace
 
 import pytest
@@ -15,8 +16,8 @@ from motion_graphics.contract import skill_contract
 from motion_graphics.doctor import capability_status
 from motion_graphics.errors import MotionGraphicsError
 from motion_graphics.executor import CANVAS_ALPHA_CODEC, Executor
-from motion_graphics.layerexport import (LAYER_EXPORT_FLAGS, LAYERS_MANIFEST_SCHEMA, alpha_step, layer_file_name, manifest_document,
-                                         parse_layer_export, retag_for)
+from motion_graphics.layerexport import (LAYER_EXPORT_FLAGS, LAYERS_MANIFEST_SCHEMA, alpha_step, canvas_rate, canvas_seconds, frame_alignment,
+                                         frame_count, layer_file_name, manifest_document, parse_layer_export, rate_of, rate_text, retag_for)
 from motion_graphics.model import parse_request
 from motion_graphics.security import PathPolicy
 
@@ -410,3 +411,162 @@ def test_a_lossless_layer_in_another_codec(skill_dir, workspace):
     with pytest.raises(MotionGraphicsError) as e:
         _executor(skill_dir, workspace).response(doc)
     assert e.value.details["reason"] == "exists" and not (workspace / "out" / "one.mp4").exists()
+
+
+# ---- the programme's frame rate and frame count (ADR-36, issue #63)
+NTSC_FRAMES = 119  # 3.97 s at 30000/1001, under a 4.0 s audio stream: the container is longer than the picture
+
+
+def test_the_rate_is_read_as_a_rational():
+    assert rate_of({"r_frame_rate": "30000/1001", "fps": 29.97}) == Fraction(30000, 1001)
+    assert rate_of({"r_frame_rate": "25/1"}) == 25
+    # a probe without r_frame_rate falls back to the decimal; 0/0 and garbage are no rate
+    assert rate_of({"fps": 29.97}) == Fraction(2997, 100) and rate_of({"r_frame_rate": "0/0", "fps": 0}) is None
+    assert rate_of({"r_frame_rate": "x/y"}) is None and rate_of({}) is None
+    assert rate_text(Fraction(30000, 1001)) == "30000/1001" and rate_text(Fraction(30)) == "30/1" and rate_text(None) is None
+
+
+def test_the_frame_count_is_the_video_streams():
+    assert frame_count({"nb_frames": 119, "duration": 3.970633}, Fraction(30000, 1001), 4.0) == 119
+    assert frame_count({"nb_frames": "119"}, None) == 119
+    # without a container count: the stream's length times its rate, else the container's length
+    assert frame_count({"duration": 3.970633}, Fraction(30000, 1001), 4.0) == 119
+    assert frame_count({}, Fraction(25), 6.0) == 150 and frame_count({}, None, 6.0) is None and frame_count({}, Fraction(25)) is None
+
+
+@pytest.mark.parametrize("rate, rational, arg, written", [
+    (Fraction(30000, 1001), True, "30000/1001", Fraction(30000, 1001)),
+    (Fraction(30000, 1001), False, "29.97", Fraction(2997, 100)),      # what ffmpeg-skill#840 is about
+    (Fraction(24000, 1001), False, "23.976", Fraction(2997, 125)),
+    (Fraction(60000, 1001), True, "60000/1001", Fraction(60000, 1001)),
+    (Fraction(30), True, "30", Fraction(30)), (Fraction(25), False, "25", Fraction(25)),
+])
+def test_what_background_fps_is_given(rate, rational, arg, written):
+    assert canvas_rate(rate, rational) == (arg, written)
+
+
+@pytest.mark.parametrize("frames, rate", [(119, Fraction(2997, 100)), (120, Fraction(30000, 1001)), (96, Fraction(2997, 125)), (150, Fraction(25)),
+                                          (1, Fraction(30)), (107892, Fraction(30000, 1001)), (240, Fraction(60000, 1001))])
+def test_the_canvas_length_lands_inside_its_last_frame(frames, rate):
+    # written to the millisecond, it is still within ((frames - 0.5) / rate, frames / rate]: the frame count either cut rule gives
+    seconds = float(f"{canvas_seconds(frames, rate):.3f}")
+    assert (frames - Fraction(1, 2)) / rate < Fraction(str(seconds)) <= Fraction(frames) / rate
+
+
+def test_frame_alignment_compares_each_layer_with_the_programme():
+    prog = {"frames": 119, "r_frame_rate": "30000/1001"}
+    same = {"frames": 119, "r_frame_rate": "30000/1001"}
+    assert frame_alignment(prog, [same, same]) == {"frames": True, "rate": True, "aligned": True}
+    assert frame_alignment(prog, [same, dict(same, r_frame_rate="2997/100")]) == {"frames": True, "rate": False, "aligned": False}
+    assert frame_alignment(prog, [dict(same, frames=120)]) == {"frames": False, "rate": True, "aligned": False}
+    assert frame_alignment({}, [same]) == {"frames": None, "rate": None, "aligned": False}
+    m = manifest_document(dict(prog, file="out.mp4"), {"alpha_codec": "prores4444", "alpha_mode": "straight"}, {}, [dict(same, id="t1", verified=True)])
+    assert m["layers"][0]["frames"] == 119 and m["layers"][0]["r_frame_rate"] == "30000/1001" and m["frame_alignment"]["aligned"] is True
+
+
+def _rate_skill(rational):
+    return SimpleNamespace(info=lambda: _info(), background_takes_rational_fps=lambda: rational)
+
+
+@pytest.mark.parametrize("rational, fps, r_frame_rate, duration", [(True, "30000/1001", "30000/1001", "3.962"), (False, "29.97", "2997/100", "3.962")])
+def test_the_canvas_is_asked_for_the_programmes_frames(rational, fps, r_frame_rate, duration):
+    video = {"r_frame_rate": "30000/1001", "fps": 29.97, "nb_frames": NTSC_FRAMES, "duration": 3.970633}
+    p = Executor(PathPolicy("."), skill=_rate_skill(rational))._canvas_parameters(1280, 720, 4.0, 29.97, "bt709", video)
+    assert (p["fps"], p["r_frame_rate"], p["frames"], p["duration"]) == (fps, r_frame_rate, NTSC_FRAMES, duration)
+    # a whole rate never needs the rational, and a checkout that is not asked (no detection on the handle) gets the decimal
+    p = Executor(PathPolicy("."), skill=SimpleNamespace(info=lambda: _info()))._canvas_parameters(320, 180, 6.0, 25.0, None,
+                                                                                                 {"r_frame_rate": "25/1", "nb_frames": 150})
+    assert (p["fps"], p["r_frame_rate"], p["frames"], p["duration"]) == ("25", "25/1", 150, "5.990")
+    # nothing probed: the earlier parameters, the source's length at its decimal rate
+    assert Executor(PathPolicy("."), skill=None)._canvas_parameters(320, 180, 6.0, 25.0, None) == {
+        "width": 320, "height": 180, "duration": "6.000", "fps": "25", "frames": None, "r_frame_rate": "25/1", "alpha_codec": CANVAS_ALPHA_CODEC,
+        "color_tags": None}
+
+
+def test_a_layer_with_another_frame_count_is_refused(tmp_path):
+    layer = tmp_path / "t1.mov"
+    layer.write_bytes(b"x")
+    probe = {"duration": 4.004, "video": {"width": 1280, "height": 720, "r_frame_rate": "2997/100", "nb_frames": 120, "duration": 4.004}}
+    ex = Executor(PathPolicy(str(tmp_path)), skill=SimpleNamespace(info=lambda: _info(), probe=lambda path, timeout=None: probe))
+    with pytest.raises(MotionGraphicsError) as e:
+        ex._validate_layer_file(layer, "layer", 1280, 720, 4.0, NTSC_FRAMES)
+    assert e.value.code == "VALIDATION_ERROR" and e.value.details["reason"] == "frame_count_mismatch"
+    assert e.value.details["frames"] == 120 and e.value.details["expected"] == NTSC_FRAMES and e.value.details["r_frame_rate"] == "2997/100"
+    meta = ex._validate_layer_file(layer, "layer", 1280, 720, 4.0, 120)
+    assert meta["frames"] == 120 and meta["r_frame_rate"] == "2997/100"
+
+
+@pytest.mark.parametrize("script, expected", [
+    # a checkout whose --fps plans the rational into its command
+    ("import json; print(json.dumps({'status': 'completed', 'commands': ['ffmpeg -f lavfi -i color=c=black@0:size=2x2:rate=30000/1001']}))", True),
+    # one whose --fps is a float (argparse refuses 30000/1001, exit 2), and one that takes it but plans the decimal
+    ("import sys; sys.stderr.write('invalid float value'); sys.exit(2)", False),
+    ("import json; print(json.dumps({'status': 'completed', 'commands': ['ffmpeg -f lavfi -i color=c=black@0:size=2x2:rate=29.97']}))", False),
+])
+def test_rational_fps_is_told_from_what_background_does(tmp_path, script, expected):
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "scripts" / "background.py").write_text(script + "\n", encoding="utf-8")
+    skill = FfmpegSkill(tmp_path)
+    assert skill.background_takes_rational_fps() is expected
+    (tmp_path / "scripts" / "background.py").unlink()
+    assert skill.background_takes_rational_fps() is expected  # asked once per checkout
+    assert FfmpegSkill(tmp_path).background_takes_rational_fps() is False  # no background tool
+
+
+def test_contract_states_the_frame_timing():
+    text = skill_contract()["layer_export"]["frame_timing"]
+    assert "r_frame_rate" in text and "frame_count_mismatch" in text and "ffmpeg-skill#840" in text
+
+
+def _ntsc_video(path):
+    """A 1280x720 H.264 picture of NTSC_FRAMES frames at 30000/1001 (3.97 s) under a 4.0 s AAC tone (the case in issue #63)."""
+    tmp = path.with_name("ntsc-video-only.mp4")
+    ff = ["ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "error"]
+    subprocess.run(ff + ["-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30000/1001", "-frames:v", str(NTSC_FRAMES), "-c:v", "libx264", "-preset", "veryfast",
+                         "-pix_fmt", "yuv420p", str(tmp)], check=True)
+    audio = path.with_name("ntsc-audio.m4a")
+    subprocess.run(ff + ["-f", "lavfi", "-i", "sine=f=440:sample_rate=48000", "-t", "4", "-c:a", "aac", str(audio)], check=True)
+    subprocess.run(ff + ["-i", str(tmp), "-i", str(audio), "-map", "0:v", "-map", "1:a", "-c", "copy", str(path)], check=True)
+
+
+def _counted(path):
+    """(r_frame_rate, frames counted by decoding) of a file's video stream."""
+    out = subprocess.run(["ffprobe", "-v", "error", "-count_frames", "-select_streams", "v:0", "-show_entries", "stream=r_frame_rate,nb_read_frames",
+                          "-of", "json", str(path)], capture_output=True, text=True, check=True).stdout
+    s = json.loads(out)["streams"][0]
+    return s["r_frame_rate"], int(s["nb_read_frames"])
+
+
+def test_an_ntsc_programmes_layers_have_its_frames(skill_dir, workspace):
+    """Issue #63: on a 30000/1001 programme whose audio is longer than its picture, every layer has the programme's frame count (it had
+    one more), and its rate when the checkout's background --fps takes a rational (kajisho5/ffmpeg-skill#840); until then 2997/100,
+    reported in frame_alignment and as a warning."""
+    _ntsc_video(workspace / "ntsc.mp4")
+    elements = [title_element("el1_title", start=0.0, end=2.0, title="Layers"), lower_third_element("el2_lower_third", start=1.0, end=3.5)]
+    doc = request_doc(elements, video="ntsc.mp4", output="out/ntsc.mp4", options=_options())
+    if not _supported(skill_dir):
+        with pytest.raises(MotionGraphicsError) as e:
+            _executor(skill_dir, workspace).response(doc)
+        assert e.value.details["reason"] == "ffmpeg_skill_lacks_flag"
+        return
+    rational = FfmpegSkill(skill_dir).background_takes_rational_fps()
+    want_rate = "30000/1001" if rational else "2997/100"
+    plan = Executor(PathPolicy(str(workspace)), _executor(skill_dir, workspace).skill, dry_run=True).response(doc)
+    canvas = plan["layer_export"]["canvas"]["parameters"]
+    assert canvas["frames"] == NTSC_FRAMES and canvas["r_frame_rate"] == want_rate and canvas["fps"] == ("30000/1001" if rational else "29.97")
+
+    res = _executor(skill_dir, workspace).response(doc)
+    le = res["layer_export"]
+    assert _counted(workspace / "out" / "ntsc.mp4") == ("30000/1001", NTSC_FRAMES)
+    assert le["programme"]["frames"] == NTSC_FRAMES and le["programme"]["r_frame_rate"] == "30000/1001"
+    assert abs(le["programme"]["video_duration"] - NTSC_FRAMES * 1001 / 30000) < 0.002   # the picture's length, under the 4 s container
+    assert le["canvas"]["frames"] == NTSC_FRAMES and le["canvas"]["r_frame_rate"] == want_rate
+    for lay in le["layers"]:
+        assert _counted(workspace / "layers" / lay["file"]) == (want_rate, NTSC_FRAMES), lay["file"]
+        assert lay["frames"] == NTSC_FRAMES and lay["r_frame_rate"] == want_rate
+    manifest = json.loads((workspace / "layers" / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["programme"]["frames"] == NTSC_FRAMES and manifest["programme"]["r_frame_rate"] == "30000/1001"
+    assert [lay["frames"] for lay in manifest["layers"]] == [NTSC_FRAMES, NTSC_FRAMES]
+    assert manifest["frame_alignment"] == le["frame_alignment"] == {"frames": True, "rate": rational, "aligned": rational}
+    rate_warnings = [w for w in res["warnings"] if "ffmpeg-skill#840" in w]
+    assert len(rate_warnings) == (0 if rational else 2), res["warnings"]

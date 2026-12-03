@@ -120,6 +120,10 @@ type, a new top-level key), before merging.
   `background --transparent` and graphics / overlay `--keep-alpha`, and each element is drawn alone on a transparent canvas with the burn's
   own call. Older checkouts refuse the option up front. The programme itself stays opaque H.264; there is no "whole graphics track" layer
   (one per element, composited in render order, is what the manifest describes).
+- **Layer export frame rate (ADR-36, 2026-12-03)**: the canvas has the programme's frame count, but a fractional rate (30000/1001) is
+  written at the decimal ffmpeg-skill's `background --fps` takes (2997/100) until kajisho5/ffmpeg-skill#840 lets it take a rational;
+  `FfmpegSkill.background_takes_rational_fps()` detects that by a dry run, so nothing here changes when it ships. Re-check #840 and
+  `test_an_ntsc_programmes_layers_have_its_frames` after each ffmpeg-skill release.
 - The pinned agent-side contract is `0.1.0`. A **new element type, a new top-level key (`platforms`, `constraints`), or a new `animation`
   string value is safe** (verified additive again for ADR-19). A **new parameter `type`** (anything other than `string`, `integer`,
   `number`, `boolean`, `color`, `position`, `font`, `path`) is **not** safe: it breaks `check_contract()` outright (ADR-11 explains the

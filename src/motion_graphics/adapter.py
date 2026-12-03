@@ -34,6 +34,7 @@ import os
 import re
 import signal
 import subprocess
+import tempfile
 import sys
 import time
 from dataclasses import dataclass, field
@@ -329,6 +330,7 @@ class FfmpegSkill:
         self.directory = directory
         self.timeout = timeout
         self._info: Optional[SkillInfo] = None
+        self._rational_fps: Optional[bool] = None
         self.runs: List[ToolRun] = []
         self._cancelled = False
 
@@ -466,6 +468,25 @@ class FfmpegSkill:
                                        {"reason": "tool_failed", "tool": f"ffmpeg-skill/{tool}", "exit_code": code, "stderr_tail": tail,
                                         "error_kind": (data.get("error") or {}).get("kind") if isinstance(data.get("error"), dict) else None})
         return run
+
+    def background_takes_rational_fps(self, timeout: Optional[float] = None) -> bool:
+        """Whether this checkout's ffmpeg-skill/background --fps takes a rational (30000/1001) and writes the canvas at exactly that
+        rate (kajisho5/ffmpeg-skill#840). Told by what the tool does, not by its version: a dry run (nothing is written) with
+        `--fps 30000/1001` must succeed and its planned command must carry the rational. Asked once per checkout (ADR-36)."""
+        if self._rational_fps is None:
+            ok = False
+            if Path(self.script("background")).is_file():
+                with tempfile.TemporaryDirectory(prefix="mg-fps-") as tmp:
+                    argv = [sys.executable, self.script("background"), "-o", os.path.join(tmp, "canvas.mov"), "--transparent", "--width", "2",
+                            "--height", "2", "--duration", "1", "--fps", "30000/1001", "--dry-run", "--json"]
+                    try:
+                        code, out, _, _ = self._popen(argv, timeout or min(self.timeout, 60.0))
+                        commands = _parse_json(out).get("commands")
+                        ok = code == 0 and isinstance(commands, list) and any("30000/1001" in str(c) for c in commands)
+                    except MotionGraphicsError:
+                        ok = False
+            self._rational_fps = ok
+        return self._rational_fps
 
     def probe(self, path: str, timeout: Optional[float] = None) -> Dict[str, Any]:
         """ffmpeg-skill/probe prints its document directly (no status envelope)."""

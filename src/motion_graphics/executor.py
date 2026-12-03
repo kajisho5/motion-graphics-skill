@@ -14,6 +14,7 @@ import json
 import os
 import re
 from dataclasses import dataclass, replace
+from fractions import Fraction
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -23,7 +24,8 @@ from .canonical import sha256_file, stable_hash
 from .colors import template_color
 from .errors import MotionGraphicsError
 from .fonts import ResolvedFont, resolve_font
-from .layerexport import ALPHA_CODECS, MANIFEST_NAME, alpha_step, layer_file_name, manifest_document, retag_for
+from .layerexport import (ALPHA_CODECS, MANIFEST_NAME, MAX_RATE_DENOMINATOR, alpha_step, canvas_rate, canvas_seconds, frame_count,
+                          layer_file_name, manifest_document, rate_of, rate_text, retag_for)
 from .layers import has_alpha, layer_placements, place_args
 from .regions import element_boxes, overlaps, resolve_regions
 from .textfit import fit as fit_text
@@ -365,6 +367,11 @@ class Executor:
             warnings += [f"elements[{layer['id']}]: ffmpeg-skill/{layer['tool'].split('/')[-1]} did not report its transparent layer verified "
                          f"(alpha step: {(layer.get('alpha') or {}).get('reason') or ('ok' if (layer.get('alpha') or {}).get('ok') else 'missing')})"
                          for layer in layer_result["layers"] if layer["verified"] is not True]
+            if layer_result["frame_alignment"]["rate"] is False:
+                prog_rate = layer_result["programme"]["r_frame_rate"]
+                warnings += [f"elements[{layer['id']}]: the layer is written at {layer.get('r_frame_rate')}, the programme at {prog_rate}: the ffmpeg-skill "
+                             f"at hand cannot make its transparent canvas at a rational rate (ffmpeg-skill/background --fps, kajisho5/ffmpeg-skill#840); "
+                             f"the frame count is the programme's" for layer in layer_result["layers"] if layer.get("r_frame_rate") != prog_rate]
         return {
             "schema": RESPONSE_SCHEMA_ID, "skill": {"id": SKILL_ID, "version": VERSION}, "ok": True, "status": "ok", "dry_run": False,
             "output": {"path": str(output_path), "sha256": final_meta["sha256"], "size": final_meta["size"], "duration": final_meta["duration"],
@@ -681,12 +688,27 @@ class Executor:
                                           {"reason": "exists", "path": str(path)})
         return {"directory": directory, "files": files, "manifest": manifest, "settings": dict(opts)}
 
-    @staticmethod
-    def _canvas_parameters(width: int, height: int, duration: float, fps: float, color_tags: Optional[str]) -> Dict[str, Any]:
+    def _takes_rational_fps(self) -> bool:
+        detect = getattr(self.skill, "background_takes_rational_fps", None)
+        return bool(detect()) if callable(detect) else False
+
+    def _canvas_parameters(self, width: int, height: int, duration: float, fps: float, color_tags: Optional[str],
+                           video: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """What ffmpeg-skill/background --transparent is asked for: the source's size, rate and length, in the canvas's alpha line; and the
-        colour tags ffmpeg-skill/color --retag then gives it (the programme's), which every layer drawn on it keeps."""
-        return {"width": width, "height": height, "duration": fmt_seconds(duration), "fps": fmt_number(fps), "alpha_codec": CANVAS_ALPHA_CODEC,
-                "color_tags": color_tags}
+        colour tags ffmpeg-skill/color --retag then gives it (the programme's), which every layer drawn on it keeps.
+
+        ADR-36: the rate is the video stream's own (r_frame_rate, a rational) and the length is its frame count, so every layer has the
+        programme's frames. `frames` and `r_frame_rate` are what the canvas is expected to probe as; r_frame_rate is the programme's unless
+        the checkout's --fps cannot take a rational (canvas_rate)."""
+        video = video or {}
+        rate = rate_of(video) or (Fraction(str(float(fps))).limit_denominator(MAX_RATE_DENOMINATOR) if fps > 0 else None)
+        if rate is None:
+            return {"width": width, "height": height, "duration": fmt_seconds(duration), "fps": fmt_number(fps), "alpha_codec": CANVAS_ALPHA_CODEC,
+                    "color_tags": color_tags}
+        fps_arg, written = canvas_rate(rate, rate.denominator != 1 and self._takes_rational_fps())
+        frames = frame_count(video, rate) if video else None
+        return {"width": width, "height": height, "duration": fmt_seconds(canvas_seconds(frames, written) if frames else duration), "fps": fps_arg,
+                "frames": frames, "r_frame_rate": rate_text(written), "alpha_codec": CANVAS_ALPHA_CODEC, "color_tags": color_tags}
 
     def _layer_box(self, el: GraphicsElement, assets: Dict[str, Dict[str, Any]], fits: Dict[str, Dict[str, Any]], width: int, height: int) -> Dict[str, Any]:
         boxes, precision = self._element_boxes(el, assets, fits, width, height)
@@ -699,12 +721,13 @@ class Executor:
     def _layer_plan(self, doc: Any, ordered: Tuple[GraphicsElement, ...], paths: Dict[str, Any], assets: Dict[str, Dict[str, Any]],
                     fits: Dict[str, Dict[str, Any]], width: int, height: int, duration: float, fps: float, source_video: Dict[str, Any]) -> Dict[str, Any]:
         # the programme's tags are known only once it is written; ffmpeg-skill tags an SDR programme BT.709 and keeps an HDR source's
+        video = source_video
         source_video = source_video if source_video.get("bt2020_or_hdr") else {"color_space": "bt709"}
         settings = paths["settings"]
         return {"directory": str(paths["directory"]), "alpha_codec": settings["alpha_codec"], "alpha_mode": settings["alpha_mode"],
                 "manifest": {"path": str(paths["manifest"])},
                 "canvas": {"tool": "ffmpeg-skill/background", "retag": "ffmpeg-skill/color",
-                           "parameters": self._canvas_parameters(width, height, duration, fps, retag_for(source_video))},
+                           "parameters": self._canvas_parameters(width, height, duration, fps, retag_for(source_video), video)},
                 "layers": [dict({"id": el.element_id, "type": el.type, "start": el.start, "end": el.end, "file": paths["files"][el.element_id].name,
                                  "tool": f"ffmpeg-skill/{ELEMENT_TYPES[el.type]['tool']}"}, **self._layer_box(el, assets, fits, width, height))
                            for el in ordered]}
@@ -716,7 +739,9 @@ class Executor:
         manifest = path.with_name(path.stem + ".json")
         record: Dict[str, Any] = {"tool": "ffmpeg-skill/background", "operation_id": identity, "parameters": params}
         if self.reuse and self._reusable(identity, path, manifest):
-            record.update(status="reused", output_hash=json.loads(manifest.read_text(encoding="utf-8"))["output_hash"], seconds=0.0, tool_commands_observed=[])
+            kept = json.loads(manifest.read_text(encoding="utf-8"))
+            record.update(status="reused", output_hash=kept["output_hash"], frames=kept.get("frames"), r_frame_rate=kept.get("r_frame_rate"), seconds=0.0,
+                          tool_commands_observed=[])
             return {"path": str(path), "record": record}
         for stale in (path, manifest):
             self._remove_partial(stale)
@@ -735,15 +760,16 @@ class Executor:
                 # tags of the picture they draw on, so every layer says the matrix it was drawn in, as the programme does
                 retag_run = self.skill.run_tool("color", [str(raw), "--retag", params["color_tags"], "-o", str(path)], self.timeout)
                 self._remove_partial(raw)
-            meta = self._validate_layer_file(path, "the transparent canvas", params["width"], params["height"], float(params["duration"]))
+            meta = self._validate_layer_file(path, "the transparent canvas", params["width"], params["height"], float(params["duration"]), params.get("frames"))
         except MotionGraphicsError:
             self._remove_partial(raw)
             self._remove_partial(path)
             raise
         manifest.write_text(json.dumps({"schema": MANIFEST_SCHEMA, "operation_id": identity, "type": "transparent-canvas", "parameters": params, "input_hashes": [],
                                         "output_hash": meta["sha256"], "output_size": meta["size"], "duration": meta["duration"], "tool": "ffmpeg-skill/background",
+                                        "frames": meta["frames"], "r_frame_rate": meta["r_frame_rate"],
                                         "tool_versions": self.tool_versions, "skill": SKILL_ID, "skill_version": VERSION}, indent=2, sort_keys=True), encoding="utf-8")
-        record.update(status="rendered", output_hash=meta["sha256"], seconds=round(run.seconds + (retag_run.seconds if retag_run else 0.0), 3),
+        record.update(status="rendered", frames=meta["frames"], r_frame_rate=meta["r_frame_rate"], output_hash=meta["sha256"], seconds=round(run.seconds + (retag_run.seconds if retag_run else 0.0), 3),
                       tool_commands_observed=run.commands + (retag_run.commands if retag_run else []),
                       verified=run.data.get("verified") if isinstance(run.data, dict) else None)
         if retag_run is not None:
@@ -751,7 +777,7 @@ class Executor:
                                "verified": retag_run.data.get("verified") if isinstance(retag_run.data, dict) else None}
         return {"path": str(path), "record": record}
 
-    def _validate_layer_file(self, path: Path, what: str, width: int, height: int, duration: float) -> Dict[str, Any]:
+    def _validate_layer_file(self, path: Path, what: str, width: int, height: int, duration: float, frames: Optional[int] = None) -> Dict[str, Any]:
         if not path.is_file() or path.stat().st_size <= 0:
             raise MotionGraphicsError("OUTPUT_ERROR", f"{what}: ffmpeg-skill reported success but wrote no file", {"reason": "missing_output", "path": str(path)})
         meta = self.skill.probe(str(path), self.timeout)
@@ -763,7 +789,13 @@ class Executor:
         if abs(got - duration) > DURATION_TOLERANCE:
             raise MotionGraphicsError("VALIDATION_ERROR", f"{what}: lasts {got:.3f}s, not the programme's {duration:.3f}s",
                                       {"reason": "duration_mismatch", "duration": got, "expected": duration, "path": str(path)})
-        return {"sha256": sha256_file(str(path)), "size": path.stat().st_size, "duration": got}
+        # ADR-36: frame for frame with the programme -- the count of frames, which a length check within a tolerance does not see
+        rate = rate_of(video)
+        count = frame_count(video, rate, got)
+        if frames is not None and count is not None and count != frames:
+            raise MotionGraphicsError("VALIDATION_ERROR", f"{what}: {count} frames at {rate_text(rate)}, not the programme's {frames}",
+                                      {"reason": "frame_count_mismatch", "frames": count, "expected": frames, "r_frame_rate": rate_text(rate), "path": str(path)})
+        return {"sha256": sha256_file(str(path)), "size": path.stat().st_size, "duration": got, "frames": count, "r_frame_rate": rate_text(rate)}
 
     def _export_layers(self, doc: Any, ordered: Tuple[GraphicsElement, ...], paths: Dict[str, Any], assets: Dict[str, Dict[str, Any]],
                        fonts_: Dict[str, ResolvedFont], fits: Dict[str, Dict[str, Any]], width: int, height: int, duration: float, fps: float,
@@ -775,7 +807,9 @@ class Executor:
         # a manifest from an earlier run (replacing it was consented to) goes first: if a layer fails below, no manifest is left describing
         # files that have since been removed or rewritten
         self._remove_partial(paths["manifest"])
-        canvas = self._canvas(work_dir, self._canvas_parameters(width, height, duration, fps, retag_for(programme.get("video") or {})))
+        prog_video = programme.get("video") or {}
+        canvas = self._canvas(work_dir, self._canvas_parameters(width, height, duration, fps, retag_for(prog_video), prog_video))
+        frames = canvas["record"]["parameters"].get("frames")
         paths["directory"].mkdir(parents=True, exist_ok=True)
         layers: List[Dict[str, Any]] = []
         for el in ordered:
@@ -789,22 +823,27 @@ class Executor:
                                          fit=fits.get(el.element_id), alpha=alpha)
             try:
                 run = self.skill.run_tool(tool, argv, self.timeout, cwd)
-                meta = self._validate_layer_file(target, f"elements[{el.element_id}] ({el.type}) layer", width, height, duration)
+                meta = self._validate_layer_file(target, f"elements[{el.element_id}] ({el.type}) layer", width, height, duration, frames)
             except MotionGraphicsError:
                 self._remove_partial(target)
                 raise
             data = run.data if isinstance(run.data, dict) else {}
             layers.append(dict({"id": el.element_id, "type": el.type, "start": el.start, "end": el.end}, **self._layer_box(el, assets, fits, width, height),
                                file=target.name, path=str(target), sha256=meta["sha256"], size=meta["size"], duration=meta["duration"],
+                               frames=meta["frames"], r_frame_rate=meta["r_frame_rate"],
                                tool=f"ffmpeg-skill/{tool}", alpha_codec=data.get("alpha_codec"), alpha_mode=data.get("alpha_mode"),
                                verified=data.get("verified") if isinstance(data.get("verified"), bool) else None, alpha=alpha_step(data),
                                seconds=run.seconds, tool_commands_observed=run.commands))
-        prog = {"file": output_path.name, "sha256": programme["sha256"], "width": width, "height": height, "duration": programme["duration"], "fps": fmt_number(fps)}
+        prog_rate = rate_of(prog_video)
+        prog = {"file": output_path.name, "sha256": programme["sha256"], "width": width, "height": height, "duration": programme["duration"], "fps": fmt_number(fps),
+                "frames": frame_count(prog_video, prog_rate) if prog_video else None, "r_frame_rate": rate_text(prog_rate),
+                "video_duration": prog_video.get("duration")}
         doc_manifest = manifest_document(prog, settings, {k: v for k, v in canvas["record"]["parameters"].items()}, layers)
         manifest_path: Path = paths["manifest"]
         manifest_path.write_text(json.dumps(doc_manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         return {"directory": str(paths["directory"]), "manifest": {"path": str(manifest_path), "sha256": sha256_file(str(manifest_path))},
                 "alpha_codec": settings["alpha_codec"], "alpha_mode": settings["alpha_mode"], "canvas": canvas["record"], "layers": layers,
+                "programme": {"frames": prog["frames"], "r_frame_rate": prog["r_frame_rate"], "video_duration": prog["video_duration"]}, "frame_alignment": doc_manifest["frame_alignment"],
                 "verified": doc_manifest["verified"]}
 
     @staticmethod

@@ -1133,3 +1133,47 @@ The version goes 0.4.5 -> 1.0.0 through the existing flow: the pull request carr
 
 Tests: `tests/test_contract.py::test_provides_lifecycle_is_the_1_0_promise`.
 
+
+## ADR-36 Layer export: the canvas has the programme's frame count and is asked for its rate as a rational (issue #63, waiting on kajisho5/ffmpeg-skill#840)
+
+2026-12-03.
+
+**Context.** On a 30000/1001 programme every layer was written at 2997/100 and could be one frame longer than the programme (issue #63). Two causes:
+
+- the canvas length was the source's *container* length. An audio stream that outlasts the picture makes it longer: a 119-frame (3.971 s) picture under a 4.000 s AAC tone gave a 4.000 s canvas, 120 frames at 29.97;
+- the canvas rate was the probe's decimal `fps` (29.97), and `ffmpeg-skill/background --fps` takes a float and writes `rate={fps:g}`. FFmpeg reads `29.97` as exactly 2997/100. Up to ffmpeg-skill 4.39.1 `--fps 30000/1001` is refused by argparse, and no other ffmpeg-skill tool that keeps alpha takes a frame rate: `graphics` / `overlay --keep-alpha` keep the rate of the picture they draw on, `color --retag` is a stream copy. This skill builds no FFmpeg command of its own (ADR-1), so the rate cannot be fixed here. kajisho5/ffmpeg-skill#840 asks for it.
+
+**Decision.**
+
+- *Frame count.* The canvas is asked for the programme's frame count: the video stream's `nb_frames` (else its length times its rate, else the container's length as before). For the plan this is the source; for the run it is the written programme, which every layer must match. The `--duration` given is a quarter frame short of that many frames at the rate the canvas is written at (`layerexport.canvas_seconds`). Measured with ffmpeg-skill 4.39.1 on FFmpeg 6.1.1, the canvas gets round(duration x rate) frames; a cut that keeps every frame starting before the duration would also give the same count at a quarter frame short.
+- *Rate.* The rate is the stream's `r_frame_rate` as a rational. A whole rate is passed as a whole number, as before. A fractional rate is passed as the rational (`30000/1001`) when the checkout's `background` takes one, and as the decimal (`29.97`) otherwise. `FfmpegSkill.background_takes_rational_fps()` tells which by what the tool does: a `--dry-run` (nothing is written) with `--fps 30000/1001` must succeed and plan the rational into its command. It asks once per checkout, so it needs no version number (ADR-18). When ffmpeg-skill#840 ships this way, NTSC layers come out at the programme's rate with no change here. If #840 ships another interface instead (a `--fps-of FILE`, say), the detection says no, the decimal is kept, and this needs a follow-up.
+- *Checks and reporting.* The canvas and each layer are probed for their frame count and `r_frame_rate`. Another frame count than the programme's is `VALIDATION_ERROR` (`details.reason` `frame_count_mismatch`), like a length mismatch. Another rate is not an error: with today's ffmpeg-skill every NTSC layer would fail. Instead:
+  - `response.layer_export` and `manifest.json` gain `programme {frames, r_frame_rate, video_duration}`, each layer's `frames` and `r_frame_rate`, and `frame_alignment {frames, rate, aligned}`;
+  - each layer at another rate gets a warning naming ffmpeg-skill#840.
+  
+  `verified` keeps its meaning (ffmpeg-skill read every layer's alpha back). The manifest's `programme.fps` and canvas `fps` stay as they were.
+- *Contract.* One key is added: `layer_export.frame_timing`. `si contract-diff` classifies the change `additive` (rule `key-added`, nothing else changed). The agent's `check_contract()` gives `[]` and `contract_drift()` gives `[]` against its 1.0.0 pin, before and after.
+
+**Measured** (1280x720 H.264, a title and a lower third, ffmpeg-skill 4.39.1, FFmpeg 6.1.1). Layers are counted by decoding (`ffprobe -count_frames`). The PSNR is of the layers laid over the clean video with `ffmpeg-skill/overlay` against the programme.
+
+| Source | Before (1.0.0): layers | After: layers | PSNR |
+|---|---|---|---|
+| 30000/1001, 119 frames, 4.0 s audio | 2997/100, 120 frames | 2997/100, 119 frames | 32.97 dB before and after; the composite has 120 frames |
+| 30000/1001, 120 frames | — | 2997/100, 120 frames | — |
+| 24000/1001, 96 frames, 4.05 s audio | — | 2997/125, 96 frames | — |
+| 30/1, 120 frames | — | 30/1, 120 frames | 42.18 dB |
+| 25/1, 100 frames | — | 25/1, 100 frames | 42.30 dB |
+
+`frame_alignment` was `{frames: true, rate: false}` for the NTSC rows and `aligned` for the whole rates.
+
+The same 30000/1001 source with a local copy of ffmpeg-skill whose `background --fps` takes a rational (a simulation of #840, not a release) gave canvas and layers at 30000/1001 with 119 frames, a 119-frame composite at 42.15 dB, `aligned: true` and no warning. So the frame count is fixed here, and the rate waits on ffmpeg-skill#840. The 2997/100 layers also cost about 9 dB when composited by FFmpeg, and they add a frame to the composite.
+
+**Tests.** `tests/test_layer_export.py`:
+
+- the rational and frame-count helpers;
+- what `--fps` is given with and without a rational-capable checkout;
+- that the quarter-frame-short length lands inside the last frame for rates from 23.976 to 60 and up to an hour of frames;
+- `frame_alignment` and the manifest fields;
+- the `frame_count_mismatch` refusal;
+- the dry-run detection against stand-in `background.py` scripts;
+- `test_an_ntsc_programmes_layers_have_its_frames`. It renders the 119-frame 30000/1001 source under 4 s of audio and counts every layer frame by frame against the programme. It expects 30000/1001 and no warning when the checkout takes a rational, and 2997/100 with `frame_alignment.rate` false and one warning per layer when it does not.
