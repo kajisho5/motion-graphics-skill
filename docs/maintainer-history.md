@@ -1,6 +1,6 @@
 # Maintainer history (moved from CLAUDE.md, 2026-12-22)
 
-What CLAUDE.md held until 2026-12-22, unchanged. It is a record, not instructions: versions, test counts, element counts and pins describe the day they were written. The rules that still hold are in [CLAUDE.md](../CLAUDE.md); the decisions are in [decisions.md](decisions.md). Known to be out of date: contract 0.1.0 and 12 element types (15 at 1.1.0), and kajisho5/ffmpeg-skill#840, which is closed.
+What CLAUDE.md held until 2026-12-22, unchanged. It is a record, not instructions: versions, test counts, element counts and pins describe the day they were written. The rules that still hold are in [AGENTS.md](../AGENTS.md); the decisions are in [decisions.md](decisions.md). Known to be out of date: contract 0.1.0 and 12 element types (15 at 1.1.0), and kajisho5/ffmpeg-skill#840, which is closed.
 
 ---
 
