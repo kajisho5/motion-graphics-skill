@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.1.1 — 2026-12-22
+
+- docs: keep only standing rules in CLAUDE.md and move its history to docs (#67) (682f07d)
+
 ## v1.1.0 — 2026-12-03
 
 - fix: layer export gives each layer the programme's frame count and asks for its rate as a rational (#63) (#64) (3c23947)
