@@ -78,3 +78,10 @@ def test_installed_copy_without_pyproject_reads_distribution_metadata(tmp_path):
     dist_info.mkdir()
     (dist_info / "METADATA").write_text("Metadata-Version: 2.1\nName: motion-graphics-skill\nVersion: 4.5.6\n", encoding="utf-8")
     assert _version_in(site, tmp_path) == "4.5.6"
+
+
+def test_the_release_tags_the_commit_it_built():
+    """`--target main` would tag whatever main is by then: a merge that lands after the release commit was pushed."""
+    workflow = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    create = [line for line in workflow.splitlines() if line.strip().startswith("gh release create")]
+    assert len(create) == 1 and '--target "$(git rev-parse HEAD)"' in create[0], create

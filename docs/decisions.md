@@ -1036,7 +1036,7 @@ ffmpeg-skill 3.8.3 (main).
 **Context.** Three repositories composite one picture over another: this skill (`image_overlay`, `logo`, `video_overlay`,
 `rendered_layer`), video-editing-skill (`OVERLAY`) and ffmpeg-skill (`overlay`, `broll`). The jobs were split by name only, and
 PiP and chroma key had no stated owner although `video_overlay` does them (ADR-15). The
-[Velisa ownership decisions 2026-11-12](https://github.com/kajisho5/Velisa/pull/156) (O10; Velisa `docs/ecosystem/DECISION_LOG.md`
+[Velisa ownership decisions 2026-11-12](https://github.com/kajisho5/Velisa/blob/main/docs/ecosystem/DECISION_LOG.md#d21--overlays-still-compositing-graphics-placement-and-the-engine) (O10; Velisa `docs/ecosystem/DECISION_LOG.md`
 D21) settled it.
 
 **Decision.**

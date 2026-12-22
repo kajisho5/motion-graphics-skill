@@ -371,8 +371,9 @@ a request — those field names are rejected recursively anywhere in the request
 (`model.ELEMENT_TYPES`, `model.ANIMATION_KINDS`, `errors.ERROR_TABLE`) — nothing in it is hand-maintained, so it
 can never claim support the renderer doesn't actually have.
 
-`contract/contract.json` is the same contract committed as a file (byte for byte the `motion-graphics contract --json` output),
-so any release's contract is `git show vX.Y.Z:contract/contract.json`, with nothing installed or run. Regenerate it
+`contract/contract.json` is the same contract committed as a file (the `motion-graphics contract --json` output, UTF-8 with
+LF line endings), so from v0.4.1 on a release's contract is `git show vX.Y.Z:contract/contract.json`, with nothing installed
+or run (an older tag has no such file: run `motion-graphics contract --json` from that release). Regenerate it
 with `python contract/generate.py` after a contract change: a test fails when it is stale, and the release workflow
 regenerates it after the version bump.
 

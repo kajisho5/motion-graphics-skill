@@ -149,7 +149,8 @@ jobs:
             echo "Tag $TAG already exists -- nothing to release."
             exit 0
           fi
-          gh release create "$TAG" --title "$TAG" --notes-file /tmp/release_notes.md --target main
+          # the release commit itself, not `main`: a merge that landed since the push would move the tag to another commit
+          gh release create "$TAG" --title "$TAG" --notes-file /tmp/release_notes.md --target "$(git rev-parse HEAD)"
 
       - name: Build package
         if: steps.version.outputs.release != 'false'
