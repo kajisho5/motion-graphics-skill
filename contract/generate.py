@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """Write or check contract/contract.json, this Skill's machine-readable contract as a committed file.
 
-The file holds exactly the bytes of `motion-graphics contract --json` (unchanged), so the contract of any
-commit or release tag can be read with `git show <tag>:contract/contract.json`, without
-installing or running this repository's code.
+The file holds `motion-graphics contract --json` output encoded as UTF-8, with CRLF normalized to LF.
+For a commit or release tag containing the file, read it with `git show <tag>:contract/contract.json`
+without installing or running that revision. For an older tag without the file, run
+`motion-graphics contract --json` from that release instead.
 
     python contract/generate.py           # regenerate the file after changing the contract
     python contract/generate.py --check   # exit 1 when the committed file is out of date (CI)
 
-The release workflow regenerates it after the version bump, so every tag's file is that tag's
-own contract output.
+The release workflow regenerates it after the version bump and commits it with the release.
 """
 import argparse
 import os
