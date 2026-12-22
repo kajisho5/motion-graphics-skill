@@ -8,6 +8,7 @@ import subprocess
 
 import pytest
 
+from motion_graphics import titlejson
 from motion_graphics.contract import skill_contract
 from motion_graphics.errors import MotionGraphicsError
 from motion_graphics.model import UNSUPPORTED_ANIMATIONS, parse_request
@@ -87,6 +88,23 @@ def test_segments_map_onto_the_parameters(tmp_path):
     assert record["layer_matched_by"] == "file" and record["alpha"] == "straight" and record["schema"] == "velisa/title@1"
     assert record["file"]["sha256"] == hashlib.sha256((tmp_path / "layer.title.json").read_bytes()).hexdigest()
     assert warnings == []
+
+
+def test_the_record_describes_the_bytes_the_segments_were_read_from(tmp_path, monkeypatch):
+    # the sidecar is replaced right after it was read: the record still names the file the values came from
+    read = titlejson.read_title_json
+    seen = []
+
+    def read_then_replace(path, where):
+        seen.append(path.read_bytes())
+        got = read(path, where)
+        path.write_text("{}", encoding="utf-8")
+        return got
+
+    monkeypatch.setattr(titlejson, "read_title_json", read_then_replace)
+    params, record, _ = _resolve(tmp_path, _sidecar())
+    assert params["in_duration"] == 0.5
+    assert record["file"] == {"sha256": hashlib.sha256(seen[0]).hexdigest(), "size": len(seen[0])}
 
 
 def test_a_zero_loop_plays_the_middle_once(tmp_path):

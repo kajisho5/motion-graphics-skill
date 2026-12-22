@@ -14,6 +14,7 @@ ffmpeg-skill/overlay composites straight alpha, so a premultiplied clip would be
 file is used; the fields this skill reads are listed in the contract's `title_json.reads`."""
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -32,7 +33,8 @@ def _fail(where: str, message: str, reason: str, **details: Any) -> MotionGraphi
     return MotionGraphicsError("INVALID_INPUT", f"{where}: {message}", dict({"field": where, "reason": reason}, **details))
 
 
-def read_title_json(path: Path, where: str) -> Any:
+def read_title_json(path: Path, where: str) -> Tuple[Any, bytes]:
+    """The parsed file and the bytes it was parsed from: the record's sha256 and size describe exactly those."""
     try:
         with open(path, "rb") as fh:
             raw = fh.read(MAX_TITLE_JSON_BYTES + 1)
@@ -41,7 +43,7 @@ def read_title_json(path: Path, where: str) -> Any:
     if len(raw) > MAX_TITLE_JSON_BYTES:
         raise _fail(where, f"title.json file is larger than {MAX_TITLE_JSON_BYTES} bytes", "bad_title_json")
     try:
-        return json.loads(raw.decode("utf-8"))
+        return json.loads(raw.decode("utf-8")), raw
     except (UnicodeDecodeError, ValueError) as e:
         raise _fail(where, f"title.json file is not valid UTF-8 JSON: {e}", "bad_title_json")
 
@@ -82,10 +84,10 @@ def map_title(doc: Any, where: str) -> Dict[str, Any]:
 def resolve_title_json(policy: Any, element_id: str, parameters: Dict[str, Any], layer_path: Path, layer_sha256: str,
                        layer_duration: float, layer_fps: float) -> Tuple[Dict[str, Any], Dict[str, Any], List[str]]:
     """(parameters with in_duration / out_duration / loop filled, the record for response.title_json, warnings)."""
-    from .canonical import sha256_file
     where = f"elements[{element_id}].parameters.title_json"
     path = policy.resolve_input(parameters["title_json"], where)
-    mapped = map_title(read_title_json(path, where), where)
+    doc, raw = read_title_json(path, where)
+    mapped = map_title(doc, where)
     if mapped.get("alpha") == "premultiplied":
         raise _fail(f"{where}.alpha", "the clip's alpha is premultiplied; ffmpeg-skill/overlay composites straight alpha, so it would be drawn "
                     "wrong: render the clip with straight alpha", "title_json_premultiplied_alpha")
@@ -121,7 +123,7 @@ def resolve_title_json(policy: Any, element_id: str, parameters: Dict[str, Any],
         else:
             params[name] = from_file[name]
             sources[name] = "title_json"
-    record = {"schema": mapped["schema"], "file": {"sha256": sha256_file(str(path)), "size": path.stat().st_size},
+    record = {"schema": mapped["schema"], "file": {"sha256": hashlib.sha256(raw).hexdigest(), "size": len(raw)},
               "layer_matched_by": matched_by, "segments": dict(seg), **({"alpha": mapped["alpha"]} if "alpha" in mapped else {}),
               "values": {n: params[n] for n in FILLS}, "sources": sources}
     if matched_by is None:
